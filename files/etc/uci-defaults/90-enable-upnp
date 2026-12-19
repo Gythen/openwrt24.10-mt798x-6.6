@@ -1,0 +1,11 @@
+#!/bin/sh
+# Enable UPnP/NAT-PMP by default on first boot.
+[ -f /etc/config/upnpd ] || exit 0
+
+uci -q get upnpd.config.enabled >/dev/null 2>&1 || exit 0
+uci -q set upnpd.config.enabled='1'
+uci -q set upnpd.config.enable_upnp='1'
+uci -q set upnpd.config.enable_natpmp='1'
+uci -q commit upnpd
+
+exit 0

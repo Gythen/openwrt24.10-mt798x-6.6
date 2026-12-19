@@ -1,0 +1,7 @@
+#!/bin/sh
+# Post-netifd WiFi bring-up (runs after S20network / S20network-wireless).
+# S10boot's uci-defaults calls "wifi up" before netifd exists, so ubus
+# network.wireless is not there yet. This late hook performs the real
+# drv_mtwifi_setup -> mtwifi_cfg setup -> ifconfig ra0 up sequence.
+( sleep 3; /usr/sbin/mtwifi-ensure >>/tmp/mtwifi-ensure.log 2>&1 ) &
+exit 0

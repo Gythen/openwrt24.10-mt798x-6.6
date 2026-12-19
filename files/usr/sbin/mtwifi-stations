@@ -1,0 +1,176 @@
+#!/bin/sh
+# Collect wireless state of the MTK closed driver for LuCI.
+#
+# libiwinfo in this build only ships the nl80211 backend while mt_wifi is a
+# pure wext driver without cfg80211 support, so every iwinfo query returns
+# empty: no radio model, no channel, no BSSID and no station list.
+#
+# The JSON files written below are merged into LuCI's runtime state by
+# /www/luci-static/resources/network.js, which keeps the stock wireless views
+# (network/wireless.js) working without any layout change.
+#
+#   /tmp/mtwifi_wifi.json     per interface: ssid/mode/channel/freq/bssid/txpower
+#   /tmp/mtwifi_stations.json per client:   ifname/mac/ip/host/signal/rate
+
+BR=br-lan
+WIFI=/tmp/mtwifi_wifi.json
+STA=/tmp/mtwifi_stations.json
+LEASES=/tmp/dhcp.leases
+
+RADIOS=/tmp/mtwifi_radios.$$
+STAINFO=/tmp/mtwifi_stainfo.$$
+trap 'rm -f $RADIOS $STAINFO' EXIT
+
+FREQ=0
+
+fetch() {
+	local out="$1" ch freq
+	ch=$(iwconfig "$2" 2>/dev/null | sed -n 's/.*Channel:\([0-9][0-9]*\).*/\1/p' | head -1)
+	freq=$(iwconfig "$2" 2>/dev/null | sed -n 's/.*Frequency:\([0-9.]*\) GHz.*/\1/p' | head -1)
+	# mt_wifi does not report Channel: over wext, derive it from the centre freq
+	if [ -z "$ch" ] && [ -n "$freq" ]; then
+		ch=$(awk -v f="$freq" 'BEGIN { printf "%d", (f < 3) ? (f * 1000 - 2407) / 5 : (f * 1000 - 5000) / 5 }')
+	fi
+
+	printf '{"ifname":"%s"' "$2" >> "$out"
+	printf ',"ssid":"%s"' "$(iwconfig "$2" 2>/dev/null | sed -n 's/.*ESSID:"\([^"]*\)".*/\1/p' | head -1)" >> "$out"
+	printf ',"mode":"%s"' "$(iwconfig "$2" 2>/dev/null | sed -n 's/.*Mode:\([A-Za-z]*\).*/\1/p' | head -1)" >> "$out"
+	printf ',"channel":%s' "${ch:-0}" >> "$out"
+	printf ',"freq":%s' "${freq:-0}" >> "$out"
+	printf ',"bssid":"%s"' "$(iwconfig "$2" 2>/dev/null | sed -n 's/.*Access Point: \([0-9A-Fa-f:]*\).*/\1/p' | head -1)" >> "$out"
+	printf ',"txpower":%s' "$(iwconfig "$2" 2>/dev/null | sed -n 's/.*Tx-Power:\([0-9][0-9]*\) dBm.*/\1/p' | head -1 | grep . || echo 0)" >> "$out"
+	printf ',"bitrate":%s' "$(iwconfig "$2" 2>/dev/null | sed -n 's/.*Bit Rate=\([0-9][0-9.]*\) Mb\/s.*/\1/p' | head -1 | cut -d. -f1 | grep . || echo 0)" >> "$out"
+	printf ',"country":"%s"' "$(uci -q get wireless.$2.country 2>/dev/null || echo CN)" >> "$out"
+	printf '}' >> "$out"
+
+	FREQ="${freq:-0}"
+}
+
+# mt_wifi has no usable station query: iwpriv only dumps the station table
+# into the kernel ring buffer, so read back the block it just appended.
+# The kernel ring buffer wraps when full, so a before/after line-count delta
+# (wc -l) stops growing and returns an empty capture (signal:0). Instead,
+# extract the most recent complete MacTable block -- from the "Dump MacTable"
+# header to the "sta_cnt=" footer -- which always holds the freshest dump.
+stainfo_dump() {
+	iwpriv "$1" show stainfo >/dev/null 2>&1
+	sleep 1
+	dmesg 2>/dev/null | sed 's/^\[[^]]*\] *//' | awk '
+		/Dump MacTable entries info/ { start = 1; n = 0 }
+		start { lines[++n] = $0 }
+		/^sta_cnt=/ { if (start) { for (i = 1; i <= n; i++) print lines[i]; start = 0 } }
+	'
+}
+
+# print "mac rssi0 rssi1 rate_tx rate_rx" for every association entry
+parse_stainfo() {
+	awk '
+	{
+		mac = ""; rssi = ""; rate = ""
+		for (i = 1; i <= NF; i++) {
+			if (mac == "" && tolower($i) ~ /^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f]){5}$/)
+				mac = tolower($i)
+			if ($i ~ /^-?[0-9]+\/-?[0-9]+\/-?[0-9]+\/-?[0-9]+$/)
+				rssi = $i
+			if ($i ~ /^[0-9]+\/[0-9]+$/)
+				rate = $i
+		}
+		if (mac != "" && rssi != "") {
+			split(rssi, r, "/"); split(rate, t, "/")
+			print mac, r[1], r[2], t[1], t[2]
+		}
+	}'
+}
+
+# --- per interface radio/network info -------------------------------
+tmp=$WIFI.$$
+: > $RADIOS
+printf '{' > $tmp
+first=1
+for d in /sys/class/net/*; do
+	ifn=$(basename "$d")
+	case "$ifn" in
+		ra[0-9]*|rax[0-9]*) ;;
+		*) continue ;;
+	esac
+	[ -n "$first" ] || printf ',' >> $tmp
+	first=""
+	printf '"%s":' "$ifn" >> $tmp
+	fetch $tmp "$ifn"
+	printf '%s %s\n' "$ifn" "$FREQ" >> $RADIOS
+done
+printf '}' >> $tmp
+mv -f $tmp $WIFI
+
+# --- per station dump (rssi/rate) -----------------------------------
+: > $STAINFO
+while read -r ifn freq; do
+	stainfo_dump "$ifn" | parse_stainfo | while read -r mac r0 r1 rt rr; do
+		echo "$ifn $mac $r0 $rt $rr" >> $STAINFO
+	done
+done < $RADIOS
+
+sta_lookup() {
+	awk -v i="$1" -v m="$2" '$1 == i && $2 == m { print $3, $4, $5; exit }' "$STAINFO" 2>/dev/null
+}
+
+# --- connected stations from the bridge FDB -------------------------
+ports=""
+for d in /sys/class/net/$BR/brif/*; do
+	[ -d "$d" ] || continue
+	ifn=$(basename "$d")
+	case "$ifn" in
+		ra*|apcli*) ;;
+		*) continue ;;
+	esac
+	pn=$(cat $d/port_no 2>/dev/null)
+	[ -n "$pn" ] || continue
+	ports="$ports $((pn)):$ifn"
+done
+
+port_ifname() {
+	local want="$1" e
+	for e in $ports; do
+		[ "${e%%:*}" = "$want" ] && { echo "${e#*:}"; return 0; }
+	done
+	return 1
+}
+
+lease_field() {
+	awk -v m="$1" -v f="$2" '$2 == m { print $f; exit }' "$LEASES" 2>/dev/null
+}
+
+radio_mhz() {
+	awk -v i="$1" '$1 == i { printf "%.0f", $2 * 1000; exit }' "$RADIOS" 2>/dev/null
+}
+
+tmp=$STA.$$
+: > $tmp
+first=1
+printf '[' >> $tmp
+
+brctl showmacs $BR 2>/dev/null | awk 'NR > 1 && $3 == "no" && $4 + 0 < 300 { print $1, tolower($2) }' |
+while read -r port mac; do
+	ifn=$(port_ifname "$port") || continue
+	ip=$(lease_field "$mac" 3)
+	host=$(lease_field "$mac" 4)
+	set -- $(sta_lookup "$ifn" "$mac")
+	sig="${1:-0}"; rt="${2:-0}"; rr="${3:-0}"
+	[ -n "$first" ] || printf ',' >> $tmp
+	first=""
+	printf '{"ifname":"%s","mac":"%s","ip":"%s","host":"%s"' \
+		"$ifn" "$(echo "$mac" | tr a-f A-F)" "${ip:--}" "${host:--}" >> $tmp
+	printf ',"signal":%s,"noise":0,"mhz":%s,"rx_rate":%s,"tx_rate":%s}' \
+		"$sig" "$(radio_mhz "$ifn")" "$rr" "$rt" >> $tmp
+done
+
+printf ']' >> $tmp
+mv -f $tmp $STA
+
+# LuCI reads these over plain HTTP (rpcd fs.read is ACL restricted)
+cp -f $WIFI /www/mtwifi_wifi.json 2>/dev/null
+cp -f $STA /www/mtwifi_stations.json 2>/dev/null
+
+cat $WIFI
+echo
+cat $STA

@@ -1,0 +1,32 @@
+#!/bin/sh /etc/rc.common
+# Bust the LuCI browser cache on every boot/flash.
+#
+# LuCI appends the "resource version" (?v=...) to every module URL and the
+# browser caches each module under that key. Two template paths feed that
+# version string:
+#
+#   * base header.ut  -> {{ PKG_VERSION }}-{{ pkgs_update_time }}
+#   * argon head.ut   -> {{ version.luciversion }}-argon-{{ readfile('/www/luci-static/argon/js-version', 16) }}
+#
+# OpenWrt builds with SOURCE_DATE_EPOCH, so both the package DB mtime and the
+# js-version file hash are frozen across rebuilds. As a result the ?v= string
+# never changes after a firmware update and browsers keep executing the old
+# cached network.js -- which is why wireless fixes appear to "not take".
+#
+# This script writes a per-boot timestamp file (consumed by the overridden
+# runtime.uc) and refreshes the argon js-version file, so whichever template
+# renders, the ?v= value changes on every boot and forces a refetch.
+
+START=96
+USE_PROCD=1
+
+start_service() {
+	local stamp
+	stamp=$(date +%s)
+
+	echo "$stamp" > /tmp/.luci_cache_stamp
+
+	# argon embeds this 16-byte file into its luci.js ?v= tag. Overwrite it
+	# with the boot epoch so the argon version string also changes per boot.
+	echo -n "$stamp" > /www/luci-static/argon/js-version 2>/dev/null
+}

@@ -1,0 +1,12 @@
+#!/bin/sh
+# First boot (fresh install or sysupgrade): self-heal MTK WiFi + turboacc.
+# IMPORTANT: run in background. S10boot executes before netifd (S20network);
+# a synchronous helper used to block the whole boot for ~50 seconds waiting
+# for ubus network.wireless / network.interface.lan that did not exist yet.
+[ -x /usr/sbin/mtwifi-ensure ] && ( sleep 1; /usr/sbin/mtwifi-ensure >>/tmp/mtwifi-ensure.log 2>&1 ) &
+
+# Default UI language
+uci -q set luci.main.lang=zh_cn
+uci -q commit luci
+
+exit 0

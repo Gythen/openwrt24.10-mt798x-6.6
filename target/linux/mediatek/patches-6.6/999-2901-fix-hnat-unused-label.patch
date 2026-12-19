@@ -1,0 +1,10 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -7169,6 +7169,7 @@
+ err_unreg_netdev:
+ 	mtk_unreg_dev(eth);
+ err_deinit_ppe:
++	(void)&&err_deinit_ppe;
+ 	mtk_napi_del(eth);
+ 	mtk_ppe_deinit(eth);
+ 	mtk_release_all_muxes(eth);

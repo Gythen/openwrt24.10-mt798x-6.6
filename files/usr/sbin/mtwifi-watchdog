@@ -1,0 +1,76 @@
+#!/bin/sh
+# mt_wifi lock/watchdog
+#
+# mtwifi.sh (the netifd driver script) serializes setup/teardown with
+# /bin/lock, the busybox applet: "lock FILE" forks a child that keeps the
+# flock and sleeps until "lock -u FILE" kill(pid)s it. Two failure modes
+# leave that child behind as an orphan:
+#   - the owning script dies before calling "lock -u";
+#   - two acquisitions race and the pid stored in the lock file no longer
+#     matches the real holder, so "lock -u" kills the wrong pid.
+# In both cases the lock is never released, every later setup blocks and
+# netifd keeps the radio at "pending": true forever - the AP never starts
+# and no SSID is beaconed.
+#
+# The watchdog only steps in when the driver is clearly wedged.
+
+LOG=/tmp/mtwifi-watchdog.log
+LOCK=/tmp/mtwifi.lock
+PENDING=0
+
+log() { echo "$(date '+%F %T') $*" >> $LOG; }
+
+lock_holders() {
+	ps w | awk '/lock \/tmp\/mtwifi\.lock/ && !/awk/ {print $1}'
+}
+
+# true while a real mtwifi handler is running (setup/teardown in progress)
+mtwifi_active() {
+	ps w | awk '/mtwifi\.sh|mtwifi_cfg/ && !/awk/ && !/watchdog/ {f=1} END {exit !f}'
+}
+
+kill_holders() {
+	local p
+	for p in $(lock_holders); do
+		kill -9 "$p" 2>/dev/null
+	done
+	rm -f $LOCK
+}
+
+# holder pid recorded in the lock file no longer matches the real holder
+stale_lock() {
+	local content p ppid
+	content="$(cat $LOCK 2>/dev/null | tr -d ' \n')"
+	[ -n "$content" ] || return 1
+	for p in $(lock_holders); do
+		[ -d /proc/$p ] || continue
+		ppid="$(awk '{print $4}' /proc/$p/stat 2>/dev/null)"
+		if [ "$content" != "$p" ]; then
+			log "stale lock: holder=$p recorded=$content (ppid=$ppid)"
+			kill_holders
+			return 0
+		fi
+	done
+	return 1
+}
+
+while :; do
+	sleep 30
+
+	if /sbin/wifi status 2>/dev/null | grep -q '"pending": true'; then
+		PENDING=$((PENDING + 1))
+		[ "$PENDING" -ge 2 ] || continue
+		if mtwifi_active; then
+			log "radio pending, handler still running - wait"
+			continue
+		fi
+		log "radio pending with no handler, recovering"
+		kill_holders
+		sleep 2
+		/sbin/wifi up >/dev/null 2>&1
+		PENDING=0
+	else
+		PENDING=0
+		stale_lock
+	fi
+done

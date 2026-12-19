@@ -1,0 +1,185 @@
+#!/bin/sh
+# MTK closed-source WiFi self-healing helper (AX3000T / MT7981B / OpenWrt 24.10)
+# Safe to run repeatedly. Invoked by 10-mtwifi-detect (netdev add) and
+# S25mtwifi (post-netifd), or manually from SSH / TTYD.
+#
+# Two independent bring-up paths are used on purpose:
+#   A) netifd path: wifi up -> drv_mtwifi_setup -> mtwifi_cfg setup
+#   B) direct path: ifconfig ra0/rax0 up  (does NOT need netifd or lua)
+# Path B is the reliable one on this image: the driver registers its netdevs
+# at module load, and ifconfig up triggers .ndo_open -> firmware download.
+
+WIFI_CFG=/etc/config/wireless
+NETJS=/www/luci-static/resources/network.js
+VIEWJS=/www/luci-static/resources/view/network/wireless.js
+LOGF=/tmp/mtwifi-ensure.log
+
+log() { logger -t mtwifi-ensure "$*"; echo "$(date +%s) $*" >> "$LOGF" 2>/dev/null; }
+
+LOCKD=/tmp/mtwifi-ensure.lockd
+if ! mkdir "$LOCKD" 2>/dev/null; then
+	log "another instance is running, skip"
+	exit 0
+fi
+trap 'rmdir "$LOCKD" 2>/dev/null' EXIT INT TERM
+
+[ -f "$WIFI_CFG" ] || : > "$WIFI_CFG"
+
+# --- 0. driver must be present -------------------------------------------
+for i in 1 2 3 4 5; do
+	[ -d /sys/module/mt_wifi ] && break
+	sleep 1
+done
+if [ -d /sys/module/mt_wifi ]; then
+	log "driver present"
+else
+	log "ERROR: /sys/module/mt_wifi missing, trying modprobe"
+	modprobe conninfra >/dev/null 2>&1
+	modprobe mt_wifi >/dev/null 2>&1
+	sleep 2
+fi
+
+# --- 1. real device names ------------------------------------------------
+DEV_LIST="$(l1util list 2>/dev/null | tr '\n' ' ' | tr -s ' ')"
+case "$DEV_LIST" in
+	*MT7981*) ;;
+	*) DEV_LIST="MT7981_1_1 MT7981_1_2" ;;
+esac
+log "driver devices: $DEV_LIST"
+
+# --- 2. remove invalid sections -------------------------------------------
+for sec in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+	case " $DEV_LIST " in
+		*" $sec "*) ;;
+		*) log "removing invalid wifi-device $sec"; uci -q delete "wireless.$sec" ;;
+	esac
+done
+for sec in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+	dev=$(uci -q get "wireless.$sec.device")
+	case " $DEV_LIST " in
+		*" $dev "*) ;;
+		*) log "removing orphan wifi-iface $sec"; uci -q delete "wireless.$sec" ;;
+	esac
+done
+
+# --- 3. correct mtwifi options --------------------------------------------
+# seed <section> <option> <value>: only fill in a value when the option is
+# empty. Anything the user edits in LuCI (SSID, key, channel, width, ...) must
+# survive a reboot, so it is never overwritten once it has a value.
+seed() { [ -n "$(uci -q get "$1.$2")" ] || uci -q set "$1.$2=$3"; }
+
+for dev in $DEV_LIST; do
+	ifname="$(l1util get "$dev" main_ifname 2>/dev/null)"
+	idx="$(l1util get "$dev" subidx 2>/dev/null)"
+	[ "$ifname" = "nil" ] && ifname=""
+	case "$idx" in
+		1|"") band=2g; hwmode=11g; htmode=HE40;  noscan=1; dbdc_main=1; channel=auto; ssid=OpenWrt-AX3000T ;;
+		*)    band=5g; hwmode=11a; htmode=HE160; noscan=0; dbdc_main=0; channel=36;   ssid=OpenWrt-AX3000T_5G ;;
+	esac
+	[ -n "$ifname" ] || { [ "$band" = 5g ] && ifname=rax0 || ifname=ra0; }
+
+	[ "$(uci -q get "wireless.$dev")" = "wifi-device" ] || uci -q set "wireless.$dev=wifi-device"
+	uci -q set "wireless.$dev.type=mtwifi"
+	uci -q set "wireless.$dev.phy=$ifname"
+	uci -q set "wireless.$dev.band=$band"
+	uci -q set "wireless.$dev.dbdc_main=$dbdc_main"
+	seed "wireless.$dev" hwmode "$hwmode"
+	seed "wireless.$dev" channel "$channel"
+	seed "wireless.$dev" txpower 100
+	seed "wireless.$dev" htmode "$htmode"
+	seed "wireless.$dev" country CN
+	seed "wireless.$dev" mu_beamformer 1
+	seed "wireless.$dev" noscan "$noscan"
+	seed "wireless.$dev" wapp 0
+	seed "wireless.$dev" serialize 1
+	seed "wireless.$dev" disabled 0
+
+	iface="default_$dev"
+	[ "$(uci -q get "wireless.$iface")" = "wifi-iface" ] || uci -q set "wireless.$iface=wifi-iface"
+	seed "wireless.$iface" device "$dev"
+	seed "wireless.$iface" network lan
+	seed "wireless.$iface" mode ap
+	seed "wireless.$iface" ssid "$ssid"
+	seed "wireless.$iface" encryption none
+done
+uci -q commit wireless
+
+# --- 4. LuCI ---------------------------------------------------------------
+# The LuCI scripts shipped in the firmware (squashfs, /rom) are the source of
+# truth. An older copy pushed into the overlay would otherwise shadow them
+# forever, because overlayfs prefers /overlay/upper over the squashfs lower
+# layer. Never write a private copy of the view here.
+for rel in network.js view/network/wireless.js; do
+	src="/rom/www/luci-static/resources/$rel"
+	dst="/www/luci-static/resources/$rel"
+	[ -f "$src" ] || continue
+	cmp -s "$src" "$dst" 2>/dev/null && continue
+	cp -f "$src" "$dst" && log "resynced $rel from firmware"
+done
+[ -d /www/luci-static/argon ] && printf 'mtwifi-%s\n' "$(date +%s)" > /www/luci-static/argon/js-version
+
+# --- 5. HNAT / fullcone ----------------------------------------------------
+mount -t debugfs none /sys/kernel/debug >/dev/null 2>&1
+for m in conninfra mt_wifi mtkhnat xt_FULLCONENAT; do
+	grep -q "^$m " /proc/modules 2>/dev/null || modprobe "$m" >/dev/null 2>&1
+done
+[ -w /sys/kernel/debug/hnat/hook_toggle ] && echo 1 > /sys/kernel/debug/hnat/hook_toggle
+[ -w /proc/sys/net/netfilter/nf_conntrack_nat_mode ] && echo 2 > /proc/sys/net/netfilter/nf_conntrack_nat_mode
+if [ -f /etc/config/turboacc ] && [ -f "/lib/modules/$(uname -r)/mtkhnat.ko" ]; then
+	uci -q set turboacc.config.fastpath=mediatek_hnat
+	uci -q set turboacc.config.fastpath_mh_eth_hnat=1
+	uci -q set turboacc.config.fastpath_mh_eth_hnat_v6=1
+	uci -q set turboacc.config.fastpath_mh_eth_hnat_macvlan=0
+	uci -q set turboacc.config.fastpath_mh_eth_hnat_bind_rate=30
+	uci -q set turboacc.config.fastpath_mh_eth_hnat_ppenum=2
+	uci -q set turboacc.config.fullcone=2
+	uci -q commit turboacc
+	/etc/init.d/turboacc enable >/dev/null 2>&1
+fi
+
+rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*
+rm -f /tmp/luci-modulecache/* 2>/dev/null
+
+# --- 6. DIRECT path (no netifd, no lua) ------------------------------------
+# The driver registers ra0/rax0/apcli* netdevs at module load. Raising them
+# triggers ndo_open -> firmware download -> radio on. This is what
+# mtwifi_cfg's "mtwifi_up" does internally, without depending on
+# mtwifi_cfg setup / dat writes / netifd ubus objects.
+FOUND=""
+for n in $(ls /sys/class/net 2>/dev/null); do
+	case "$n" in
+		ra[0-9]*|rax[0-9]*|apcli[0-9]*|apclix[0-9]*) ;;
+		*) continue ;;
+	esac
+	FOUND="$FOUND $n"
+	ifconfig "$n" up >/dev/null 2>&1
+	log "direct ifconfig $n up"
+done
+log "driver netdevs:$FOUND"
+[ -z "$FOUND" ] && log "WARN: no ra*/apcli* netdev registered by driver"
+
+# --- 7. netifd path, only if netifd is actually up ------------------------
+READY=0
+for i in 1 2 3 4 5; do
+	ubus list network.wireless >/dev/null 2>&1 && { READY=1; break; }
+	sleep 1
+done
+if [ "$READY" = "1" ]; then
+	ubus -t 20 wait_for network.interface.lan >/dev/null 2>&1 || true
+	log "netifd ready: leave wireless setup to netifd"
+	# Do NOT call "wifi up" here. netifd already drives drv_mtwifi_setup and
+	# mtwifi.sh serializes it with /bin/lock; a second, concurrent wifi up
+	# races that lock and leaves an orphan lock holder behind, which makes
+	# every later setup/teardown block forever (radio stuck in pending).
+	for n in $FOUND; do
+		ifconfig "$n" up >/dev/null 2>&1
+	done
+else
+	log "netifd not ready, defer netifd path to S25mtwifi"
+fi
+
+STATUS="$(/sbin/wifi status 2>/dev/null | tr '\n' ' ' | cut -c1-400)"
+log "wifi status: $STATUS"
+log "mtwifi ensure finished: $DEV_LIST"
+
+exit 0
