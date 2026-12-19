@@ -1,6 +1,6 @@
-src-git packages https://git.openwrt.org/feed/packages.git;openwrt-24.10
-src-git luci https://git.openwrt.org/project/luci.git;openwrt-24.10
-src-git routing https://git.openwrt.org/feed/routing.git;openwrt-24.10
-src-git telephony https://git.openwrt.org/feed/telephony.git;openwrt-24.10
+src-git packages https://git.openwrt.org/feed/packages.git^c3b93a4584e32d184cd2841a1da8550777b41a61
+src-git luci https://git.openwrt.org/project/luci.git^3e7785d0204261c3f74d529d00379a98922aec2a
+src-git routing https://git.openwrt.org/feed/routing.git^6310a34d521da859ad577ab734afef85304c25d8
+src-git telephony https://git.openwrt.org/feed/telephony.git^695f4f4a733dfaf10922d24bf9dbdfd509b8a6d4
 src-git mtk_openwrt_feed https://github.com/mediatek/mtk-openwrt-feeds.git^11b16a35d5ed52ed2bc10c048fc6e1083257dbfe
 src-git istore https://github.com/linkease/istore;main
