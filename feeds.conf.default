@@ -1,3 +1,11 @@
+# PassWall: passwall_packages must come before packages. After
+#   ./scripts/feeds update -a
+# remove the duplicated packages provided by the packages feed, otherwise the
+# older copies there take priority over the passwall_packages versions:
+#   rm -rf feeds/packages/net/microsocks feeds/packages/net/sing-box \
+#          feeds/packages/net/v2ray-geodata feeds/packages/net/xray-core
+#   ./scripts/feeds install -a
+src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git^74f2a4e852305ce48229ffabf6dacecc9ed85b32
 src-git packages https://git.openwrt.org/feed/packages.git^c3b93a4584e32d184cd2841a1da8550777b41a61
 src-git luci https://git.openwrt.org/project/luci.git^3e7785d0204261c3f74d529d00379a98922aec2a
 src-git routing https://git.openwrt.org/feed/routing.git^6310a34d521da859ad577ab734afef85304c25d8
